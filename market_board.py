@@ -3,8 +3,12 @@
 실행:  python market_board.py           (매일 장 마감 후 1회)
        python market_board.py --cache   (오늘 받은 데이터를 재사용, 화면만 다시 그릴 때)
 """
-import sys, html, pickle, warnings, datetime as dt
+import os, re, sys, json, html, pickle, warnings, datetime as dt
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlencode, unquote
+from urllib.request import urlopen
 
 import numpy as np
 import pandas as pd
@@ -58,7 +62,28 @@ SECTIONS = [
                 ('2809.HK', '클린에너지'), ('2820.HK', '바이오'), ('3069.HK', '항셍바이오'), ('3110.HK', '항셍고배당')]),
 ]
 KR_INDICES = [('^KS11', '코스피'), ('^KQ11', '코스닥')]
-REGIONS = [('kr', '한국'), ('us', '미국'), ('jp', '일본'), ('eu', '유럽'), ('cn', '중국')]
+REGIONS = [('kr', '한국'), ('us', '미국'), ('jp', '일본'), ('eu', '유럽'), ('cn', '중국'), ('macro', '매크로'), ('mon', '수출·소비')]
+
+# ── 매크로(일간): (출처, 코드, 이름, 금리형 — 변화를 bp로, 설명) ──────────────
+MACRO = [('fred', 'DGS10', '미국 10년 국채금리', True, '미 국채 10년물 수익률(FRED DGS10)'),
+         ('fred', 'BAMLH0A0HYM2', '하이일드 스프레드', True, 'ICE BofA 미국 하이일드 OAS — 오르면 신용 위험이 커진다는 뜻'),
+         ('yf', 'DX-Y.NYB', '달러인덱스', False, 'ICE 달러인덱스(DXY)'),
+         ('yf', 'GC=F', '금', False, 'COMEX 금 선물'), ('yf', 'HG=F', '구리', False, 'COMEX 구리 선물'),
+         ('yf', 'NG=F', '천연가스', False, 'NYMEX 헨리허브 천연가스 선물'),
+         ('yf', 'BDRY', '해운운임(건화물선)', False, 'BDI 운임선물 ETF — 컨테이너(SCFI)는 무료 API가 없어 건화물선 운임으로 대신')]
+
+# ── 월간: 한국은행 수출물가(품목별, 달러기준) · 관세청 수출 · FRED ─────────────
+ECOS_ITEMS = [('30911201AA', 'D램 수출물가'), ('30911202AA', '플래시메모리 수출물가')]
+TRADE = [('8542', '반도체 수출', 'HS 8542 집적회로'), ('3304', '화장품 수출', 'HS 3304'),
+         ('190230', '라면 수출', 'HS 190230'), ('2105', '아이스크림 수출', 'HS 2105')]
+FRED_M = ['RSAFS', 'UMCSENT']
+TRADE_REGIONS = [('미국', 'US'), ('일본', 'JP'), ('중국', 'CN'), ('홍콩·대만', 'HK TW'),
+                 ('유럽', 'DE FR NL IT ES PL GB BE SE AT CZ DK FI IE PT GR HU RO SK SI BG HR LT LV EE LU CY MT CH NO'),
+                 ('중동', 'AE SA KW QA OM BH IL JO IQ IR LB YE SY'), ('동남아', 'VN TH SG MY ID PH KH MM LA BN'),
+                 ('러시아·CIS', 'RU KZ KG UZ BY AM AZ TJ TM MD')]
+REGION_OF = {c: r for r, cs in TRADE_REGIONS for c in cs.split()}
+# 국가코드 없이 전체 조회가 안 될 때 합산할 주요 교역국
+TRADE_FALLBACK = 'US JP CN HK TW VN TH SG MY ID PH IN AU CA MX DE FR NL IT ES PL GB BE AE SA KW QA IL RU KZ KG'.split()
 
 # ── 한국 업종: KSIC 업종 → 그룹 ─────────────────────────────────────────
 KR_GROUPS = {
@@ -166,15 +191,105 @@ def cap_weighted(px, shares):
     return (1 + r.fillna(0)).cumprod() * 100
 
 
+def fred(sid, years=3):
+    start = dt.date.today() - dt.timedelta(days=365 * years + 40)
+    s = pd.read_csv(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd={start}',
+                    index_col=0, parse_dates=True, na_values='.').iloc[:, 0]
+    return s.dropna().astype(float)
+
+
+def ecos(item, months=50):
+    """한국은행 수출물가지수(품목별, 402Y016) 달러기준. ECOS_KEY가 없으면 sample 키(10건씩)로 나눠 받는다."""
+    key = os.environ.get('ECOS_KEY') or 'sample'
+    step = 10 if key == 'sample' else 100
+    p1 = pd.Period(dt.date.today(), 'M')
+    p0 = p1 - months
+    rows, i, total = [], 1, 1
+    while i <= total:
+        u = (f'https://ecos.bok.or.kr/api/StatisticSearch/{key}/json/kr/{i}/{i + step - 1}/402Y016/M/'
+             f'{p0.strftime("%Y%m")}/{p1.strftime("%Y%m")}/{item}/D')
+        r = json.loads(urlopen(u, timeout=30).read())['StatisticSearch']
+        total, i = r['list_total_count'], i + step
+        rows += r['row']
+    return pd.Series({pd.to_datetime(x['TIME'], format='%Y%m'): float(x['DATA_VALUE']) for x in rows}).sort_index()
+
+
+def trade_rows(hs, cnty, y0, y1):
+    """관세청 품목별 국가별 수출입실적(공공데이터포털) — (연월, 국가, HS, 수출달러) 목록."""
+    q = dict(serviceKey=unquote(os.environ['DATA_GO_KR_KEY']), strtYymm=y0, endYymm=y1, hsSgn=hs)
+    if cnty:
+        q['cntyCd'] = cnty
+    for n in range(3):
+        try:
+            root = ET.fromstring(urlopen(f'https://apis.data.go.kr/1220000/nitemtrade/getNitemtradeList?{urlencode(q)}',
+                                         timeout=60).read())
+            break
+        except Exception:
+            if n == 2:
+                raise
+    code = root.findtext('.//resultCode')
+    if code not in ('00', '0'):
+        raise RuntimeError(f'{code} {root.findtext(".//resultMsg") or root.findtext(".//returnAuthMsg")}')
+    return [(it.findtext('year'), it.findtext('statCd') or '', it.findtext('hsCd') or '', float(it.findtext('expDlr') or 0))
+            for it in root.iter('item') if re.fullmatch(r'\d{4}\.\d{2}', it.findtext('year') or '')]
+
+
+def trade(hs):
+    """월별 × 국가별 수출액(달러) 표와, 주요국 합산(근사)인지 여부."""
+    p1 = pd.Period(dt.date.today(), 'M')
+    wins = [((p1 - 12 * k - 11).strftime('%Y%m'), (p1 - 12 * k).strftime('%Y%m')) for k in range(4)]
+    try:
+        rows, approx = [r for w in wins for r in trade_rows(hs, None, *w)], False
+        if len({r[1] for r in rows}) < 5:
+            raise ValueError('국가별 행 없음')
+    except Exception as e:
+        print(f'  {hs}: 전체 조회 실패({e}) → 주요 {len(TRADE_FALLBACK)}개국 합산')
+        with ThreadPoolExecutor(8) as ex:
+            parts = ex.map(lambda a: trade_rows(hs, *a), [(c, *w) for c in TRADE_FALLBACK for w in wins])
+            rows, approx = [r for p in parts for r in p], True
+    df = pd.DataFrame(rows, columns=['ym', 'cty', 'hs', 'v'])
+    df = df[df.cty.str.fullmatch('[A-Z]{2}') & (df.hs.str.len() == df.hs.str.len().min())]   # 하위 HS가 섞이면 가장 굵은 단위만
+    m = df.pivot_table(index='ym', columns='cty', values='v', aggfunc='sum').fillna(0)
+    m.index = pd.to_datetime(m.index, format='%Y.%m')
+    return m.sort_index(), approx
+
+
+def external():
+    """FRED·한국은행·관세청 데이터. 하나가 실패해도 나머지는 그린다(실패는 오류 문자열로 남김)."""
+    out = {}
+
+    def safe(k, f, *a):
+        try:
+            out[k] = f(*a)
+        except Exception as e:
+            out[k] = f'{type(e).__name__}: {e}'[:200]
+            print('  실패', k, out[k])
+    for _, sid, *_ in [m for m in MACRO if m[0] == 'fred']:
+        safe(sid, fred, sid)
+    for sid in FRED_M:
+        safe(sid, fred, sid, 5)
+    for code, _ in ECOS_ITEMS:
+        safe(code, ecos, code)
+    if os.environ.get('DATA_GO_KR_KEY'):
+        for hs, *_ in TRADE:
+            safe(hs, trade, hs)
+    return out
+
+
 def load(use_cache):
     CACHE.mkdir(exist_ok=True)
     f = CACHE / f'{dt.datetime.now(KST):%Y%m%d}.pkl'
     if use_cache and f.exists():
-        return pickle.loads(f.read_bytes())
-    uni = kr_universe()
-    overseas = sorted({t for s in SECTIONS for t, _ in s['indices'] + s['items']} | {t for t, _ in KR_INDICES})
-    print(f'해외 {len(overseas)}개, 한국 {len(uni)}종목 다운로드…')
-    data = dict(ov=download(overseas), kr=download(uni.Ticker.tolist()), uni=uni)
+        data = pickle.loads(f.read_bytes())
+    else:
+        uni = kr_universe()
+        overseas = sorted({t for s in SECTIONS for t, _ in s['indices'] + s['items']} | {t for t, _ in KR_INDICES}
+                          | {m[1] for m in MACRO if m[0] == 'yf'})
+        print(f'해외 {len(overseas)}개, 한국 {len(uni)}종목 다운로드…')
+        data = dict(ov=download(overseas), kr=download(uni.Ticker.tolist()), uni=uni)
+    if 'ext' not in data:
+        print('FRED·한국은행·관세청…')
+        data['ext'] = external()
     f.write_bytes(pickle.dumps(data))
     return data
 
@@ -199,7 +314,7 @@ def ret_since(s, **offset):
     return (s.iloc[-1] / base - 1) * 100 if pd.notna(base) else np.nan
 
 
-def stats(s, bench=None):
+def stats(s, bench=None, rate=False):
     s = s.dropna()
     if len(s) < 260:
         return None
@@ -209,11 +324,15 @@ def stats(s, bench=None):
         if now:
             badges.append((label, now[0], now[1], now != prev))
     r3 = ret_since(s, months=3)
-    return dict(
+    st = dict(
         last=s.iloc[-1], date=s.index[-1], day=(s.iloc[-1] / s.iloc[-2] - 1) * 100,
         m1=ret_since(s, months=1), rel3=r3 - ret_since(bench.dropna(), months=3) if bench is not None else np.nan,
         dd52=(s.iloc[-1] / s[s.index > s.index[-1] - pd.Timedelta(weeks=52)].max() - 1) * 100,
         badges=badges, daily=s)
+    if rate:                                   # 금리·스프레드는 % 대신 bp 변화
+        bp = lambda **o: (s.iloc[-1] - s.asof(s.index[-1] - pd.DateOffset(**o))) * 100
+        st.update(rate=True, day=(s.iloc[-1] - s.iloc[-2]) * 100, m1=bp(months=1), y1=bp(years=1))
+    return st
 
 
 # ── 그리기 ──────────────────────────────────────────────────────────────
@@ -221,10 +340,14 @@ def pct(v, digits=0, unit='%'):
     if pd.isna(v):
         return '–'
     v = round(v, digits)
-    return f'{v:+.{digits}f}{unit}'.replace('+0%', '0%').replace('-0%', '0%').replace('+0p', '0p').replace('-0p', '0p')
+    return f'{v:+.{digits}f}{unit}' if v else f'0{unit}'
 
 
-def spark(s):
+def money(v):
+    return f'{v / 1e8:,.0f}억$' if v >= 1e10 else f'{v / 1e8:.1f}억$' if v >= 1e8 else f'{v / 1e4:,.0f}만$'
+
+
+def spark(s, level=None):
     W, H, L, R, T, B = 300, 112, 6, 246, 12, 88
     w = resample(s, 'W').iloc[-104:]
     mas = [(cls, resample(s.rolling(n).mean(), 'W').reindex(w.index)) for n, cls in MA_LINES]
@@ -243,8 +366,8 @@ def spark(s):
     ey = min(max(y(w.iloc[-1]) + 4, T + 14), B + 2)
     parts = [f'<svg viewBox="0 0 {W} {H}" class="sp">',
              f'{mlines}<polyline class="px" points="{line}"/>',
-             f'<text x="{R + 4}" y="{ey:.1f}" class="lb end">{pct(end)}</text>']
-    if peak - end >= 5:
+             f'<text x="{R + 4}" y="{ey:.1f}" class="lb end">{level or pct(end)}</text>']
+    if peak - end >= 5 and not level:
         parts.append(f'<text x="{W - 2}" y="{T - 2}" class="lb pk" text-anchor="end">{pct(peak)}</text>')
     seen = set()
     for i, d in enumerate(w.index):
@@ -257,17 +380,87 @@ def spark(s):
 
 def card(name, sub, st, kind, tip=''):
     changed = any(b[3] for b in st['badges'])
+    rate = st.get('rate')
     cls = 'card' + (' idx' if kind == 'index' else ' chg' if changed else '')
     day_cls = 'up' if st['day'] > 0 else 'down' if st['day'] < 0 else ''
     badges = ''.join(
         f'<span class="b {k}{" now" if c else ""}">{lab}{"▲" if above else "▼"}</span>'
         for lab, k, above, c in st['badges'])
-    foot = (f'1개월 {pct(st["m1"])} · 52주 고점 대비 {pct(st["dd52"])}' if kind == 'index'
-            else f'1개월 {pct(st["m1"])} · 3개월 상대 {pct(st["rel3"], unit="%p")}')
+    foot = (f'1개월 {pct(st["m1"], unit="bp")} · 1년 {pct(st["y1"], unit="bp")}' if rate
+            else f'1개월 {pct(st["m1"])} · 3개월 상대 {pct(st["rel3"], unit="%p")}' if kind == 'item'
+            else f'1개월 {pct(st["m1"])} · 52주 고점 대비 {pct(st["dd52"])}')
+    day = pct(st['day'], 0, 'bp') if rate else pct(st['day'], 1)
+    level = f'{st["last"]:.2f}%' if rate else None
     t = f' title="{html.escape(tip)}"' if tip else ''
     return (f'<div class="{cls}"{t}><div class="hd"><b>{html.escape(name)}</b><span class="tk">{html.escape(sub)}</span>'
-            f'<span class="d {day_cls}">{pct(st["day"], 1)}</span></div>{spark(st["daily"])}'
+            f'<span class="d {day_cls}">{day}</span></div>{spark(st["daily"], level)}'
             f'<div class="bd">{badges}</div><div class="ft">{foot}</div></div>')
+
+
+def mspark(s, fmt):
+    """월간 막대(전년 같은 달보다 크면 빨강·작으면 파랑) + 12개월 평균선, 최근 24개월."""
+    W, H, L, R, T, B = 300, 112, 6, 246, 12, 88
+    yoy, avg = s / s.shift(12) - 1, s.rolling(12).mean()
+    w, a = s.iloc[-24:], avg.iloc[-24:]
+    vals = pd.concat([w, a]).dropna()
+    hi, lo = vals.max(), vals.min()
+    lo -= (hi - lo) * 0.25
+    span = (hi - lo) or 1
+    bw = (R - L) / len(w)
+    y = lambda v: B - (B - T) * (v - lo) / span
+    parts = [f'<svg viewBox="0 0 {W} {H}" class="sp">']
+    for i, (d, v) in enumerate(w.items()):
+        g = yoy.get(d)
+        c = ' up' if g > 0 else ' down' if g < 0 else ''
+        parts.append(f'<rect class="bar{c}" x="{L + i * bw + bw * .15:.1f}" y="{y(v):.1f}" width="{bw * .7:.1f}" height="{B - y(v):.1f}"/>')
+        if d.month in (1, 7):
+            parts.append(f'<text x="{L + i * bw:.1f}" y="{H - 6}" class="ax">{d:%y.%m}</text>')
+    parts.append('<polyline class="ma m50" points="'
+                 + ' '.join(f'{L + (i + .5) * bw:.1f},{y(v):.1f}' for i, v in enumerate(a) if pd.notna(v)) + '"/>')
+    ey = min(max(y(w.iloc[-1]) + 4, T + 14), B + 2)
+    parts.append(f'<text x="{R + 4}" y="{ey:.1f}" class="lb end">{fmt(w.iloc[-1])}</text></svg>')
+    return ''.join(parts)
+
+
+def mcard(name, sub, s, fmt, tip=''):
+    s = s.dropna().groupby(level=0).last().asfreq('MS')
+    yoy = (s / s.shift(12) - 1) * 100
+    s3 = s.rolling(3).sum()
+    r3 = (s3 / s3.shift(12) - 1) * 100
+    g = yoy.iloc[-1]
+    chips = ''.join(f'<span class="b {"up" if v > 0 else "down" if v < 0 else "mix"}">{d.month}월 {pct(v)}</span>'
+                    for d, v in yoy.iloc[-3:].items())
+    t = f' title="{html.escape(tip)}"' if tip else ''
+    return (f'<div class="card"{t}><div class="hd"><b>{html.escape(name)}</b><span class="tk">{html.escape(sub)}</span>'
+            f'<span class="d {"up" if g > 0 else "down" if g < 0 else ""}"><small>전년비</small> {pct(g, 1)}</span></div>'
+            f'{mspark(s, fmt)}<div class="bd">{chips}</div>'
+            f'<div class="ft">{s.index[-1]:%y.%m} · 전월비 {pct((s.iloc[-1] / s.iloc[-2] - 1) * 100, 1)}'
+            f' · 3개월 전년비 {pct(r3.iloc[-1])}</div></div>')
+
+
+def mini(s):
+    lo, hi = s.min(), s.max()
+    pts = ' '.join(f'{70 * i / (len(s) - 1):.1f},{16 - 14 * (v - lo) / ((hi - lo) or 1):.1f}' for i, v in enumerate(s))
+    return f'<svg viewBox="0 0 70 18"><polyline class="ms" points="{pts}"/></svg>'
+
+
+def region_card(name, m):
+    """국가별 수출 표 → 지역별 최근 3개월 합계·전년비·비중·2년 추이."""
+    g = m.T.groupby(lambda c: REGION_OF.get(c, '기타')).sum().T.asfreq('MS', fill_value=0)
+    g['합계'] = g.sum(axis=1)
+    s3 = g.rolling(3).sum()
+    now, ago = s3.iloc[-1], s3.iloc[-13]
+    yoy = ((now / ago - 1) * 100).replace([np.inf, -np.inf], np.nan)
+    share = now / now['합계'] * 100
+    order = sorted([r for r in g if r != '합계'], key=lambda r: (r == '기타', -np.nan_to_num(yoy[r], nan=-1e9))) + ['합계']
+    rows = ''.join(
+        f'<tr{" class=tot" if r == "합계" else ""}><td>{r}</td><td>{money(now[r])}</td>'
+        f'<td class="{"up" if yoy[r] > 0 else "down" if yoy[r] < 0 else ""}">{pct(yoy[r])}</td>'
+        f'<td>{share[r]:.0f}%</td><td>{mini(s3[r].iloc[-24:])}</td></tr>' for r in order)
+    per = f'{g.index[-3]:%y.%m}~{g.index[-1]:%m}'
+    return (f'<div class="card wide"><div class="hd"><b>{html.escape(name)}</b><span class="tk">최근 3개월 {per}, 전년 같은 기간 대비</span></div>'
+            f'<table class="rg"><tr><th>지역</th><th>3개월 합</th><th>전년비</th><th>비중</th><th>2년 추이(3개월 합)</th></tr>'
+            f'{rows}</table></div>')
 
 
 def section(sid, title, index_cards, items):
@@ -307,7 +500,48 @@ def build(data):
         asof[s['region']] = max(asof.get(s['region'], pd.Timestamp(0)), bench.dropna().index[-1])
         out.append(section(sid, s['title'], idx_cards, items))
 
-    nav = ' '.join(f'<a href="#{rid}">{nm} <small>{asof[rid]:%m.%d}</small></a>' for rid, nm in REGIONS if rid in asof)
+    # 매크로(일간) — 정의 순서대로
+    ext = data.get('ext', {})
+    cards = []
+    for src, code, nm, rate, tip in MACRO:
+        s = ext.get(code) if src == 'fred' else ov.get(code)
+        if isinstance(s, pd.Series) and (st := stats(s, rate=rate)):
+            cards.append(card(nm, code.lstrip('^'), st, 'macro', tip))
+            asof['macro'] = max(asof.get('macro', pd.Timestamp(0)), st['date'])
+    out.append(section('macro', '매크로 — 금리·신용·달러·원자재·운임', cards, []))
+
+    # 월간 지표
+    cards, months, notes = [], [], []
+
+    def add(nm, sub, s, fmt, tip=''):
+        if isinstance(s, pd.Series) and len(s.dropna()) > 15:
+            cards.append(mcard(nm, sub, s, fmt, tip))
+            months.append(s.dropna().index[-1])
+    tr = {hs: ext.get(hs) for hs, *_ in TRADE}
+    ttip = lambda hs: '관세청 통관 기준, 매월 15일경 전월분 반영' + (f' · 주요 {len(TRADE_FALLBACK)}개국 합(근사)' if tr[hs][1] else '')
+    ok = {hs for hs, v in tr.items() if isinstance(v, tuple)}
+    if '8542' in ok:
+        add('반도체 수출', 'HS 8542', tr['8542'][0].sum(axis=1), money, ttip('8542') + ' · HS 8542 집적회로')
+    for code, nm in ECOS_ITEMS:
+        add(nm, '달러기준', ext.get(code), '{:.0f}'.format, '한국은행 수출물가지수(품목별), 2020=100')
+    for hs, nm, sub in TRADE[1:]:
+        if hs in ok:
+            add(nm, sub, tr[hs][0].sum(axis=1), money, ttip(hs))
+            if hs == '3304':
+                cards.append(region_card('화장품 수출 — 지역별', tr[hs][0]))
+    add('미국 소매판매', 'RSAFS', ext.get('RSAFS') * 1e6 if isinstance(ext.get('RSAFS'), pd.Series) else None, money,
+        '계절조정 명목 소매판매(식품 서비스 포함)')
+    add('미시간 소비심리', 'UMCSENT', ext.get('UMCSENT'), '{:.1f}'.format, '미시간대 소비자심리지수, 1966년 1분기=100')
+    if not os.environ.get('DATA_GO_KR_KEY') and not ok:
+        notes.append('관세청 수출(반도체·화장품·라면·아이스크림)은 공공데이터포털 인증키(DATA_GO_KR_KEY)를 넣으면 나와요.')
+    notes += [f'{hs} {v}' for hs, v in tr.items() if isinstance(v, str)]
+    cards += [f'<div class="card note">{html.escape(n)}</div>' for n in notes]
+    if months:
+        asof['mon'] = f'{max(months):%y.%m}'
+    out.append(section('mon', '수출·소비 — 월간 (막대: 전년 같은 달보다 크면 빨강·작으면 파랑, 선: 12개월 평균)', cards, []))
+
+    nav = ' '.join(f'<a href="#{rid}">{nm} <small>{v if isinstance(v := asof[rid], str) else f"{v:%m.%d}"}</small></a>'
+                   for rid, nm in REGIONS if rid in asof)
     return PAGE.format(nav=nav, body=''.join(out), now=dt.datetime.now(KST).strftime('%Y-%m-%d %H:%M KST'))
 
 
@@ -344,14 +578,24 @@ h2{{font-size:18px;margin:26px 0 12px}}
 .b.up{{background:var(--upbg);color:var(--up)}}.b.down{{background:var(--downbg);color:var(--down)}}
 .b.mix{{background:var(--mixbg);color:var(--sub)}}.b.now{{border-color:var(--chg)}}
 .ft{{text-align:right;color:var(--sub);font-size:12px;margin-top:4px}}
+.d small{{font-weight:400;color:var(--sub);font-size:11px}}
+.bar{{fill:var(--sub);opacity:.35}}.bar.up{{fill:var(--up);opacity:.55}}.bar.down{{fill:var(--down);opacity:.55}}
+@media (min-width:600px){{.wide{{grid-column:span 2}}}}
+.rg{{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}}
+.rg td,.rg th{{padding:4px;text-align:right;border-bottom:1px solid var(--line)}}.rg th{{color:var(--sub);font-weight:400}}
+.rg td:first-child,.rg th:first-child{{text-align:left;white-space:nowrap}}.rg tr.tot td{{font-weight:700;border-bottom:0}}
+.rg td.up{{color:var(--up)}}.rg td.down{{color:var(--down)}}
+.rg svg{{width:70px;height:18px;vertical-align:middle}}.ms{{fill:none;stroke:var(--ink);stroke-width:1.2}}
+.note{{color:var(--sub);font-size:12.5px;line-height:1.6}}
 footer{{text-align:center;color:var(--sub);font-size:12px;padding:20px}}
 </style></head><body>
 <header><h1>시장 그룹판<small>일·주·월 추세 · 2년 주봉 종가와 50·120·200일선</small></h1>
 <div class="tip">칩: <span class="b up">일▲</span> 이평 위·이평 상승 &nbsp;<span class="b down">주▼</span> 이평 아래·이평 하락
 &nbsp;<span class="b mix">월▲</span> 엇갈림 &nbsp;<span class="b up now">일▲</span> 오늘 바뀜 · 일=50일선, 주=30주선, 월=10개월선.
-선: <b class="c50">━ 50일</b> <b class="c120">━ 120일</b> <b class="c200">━ 200일</b>.<br>업종은 3개월 상대수익률(지수 대비) 순. 지수 카드는 검은 테, 오늘 칩이 바뀐 카드는 주황 테.</div></header>
+선: <b class="c50">━ 50일</b> <b class="c120">━ 120일</b> <b class="c200">━ 200일</b>.<br>업종은 3개월 상대수익률(지수 대비) 순. 지수 카드는 검은 테, 오늘 칩이 바뀐 카드는 주황 테.
+<br>매크로의 금리·스프레드는 변화를 bp로 표시. 월간 카드의 칩은 최근 3개월 각각의 전년 같은 달 대비 증감.</div></header>
 <nav>{nav}</nav><main>{body}</main>
-<footer>생성 {now} · 데이터: Yahoo Finance, KRX(FinanceDataReader) · 한국 업종은 시총 1000억 이상 종목, 현재 상장주식수 기준 근사</footer>
+<footer>생성 {now} · 데이터: Yahoo Finance, KRX(FinanceDataReader), FRED, 한국은행 ECOS, 관세청(공공데이터포털) · 한국 업종은 시총 1000억 이상 종목, 현재 상장주식수 기준 근사</footer>
 </body></html>'''
 
 
