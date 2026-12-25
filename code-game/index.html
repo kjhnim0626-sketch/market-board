@@ -26,9 +26,12 @@ details{margin-top:16px;color:var(--sub);font-size:14px}
 <p>내 차례에 ① 타일 1장 뽑기 ② 상대의 가려진 타일을 골라 숫자 맞히기.<br>맞히면 그 타일이 공개되고, 더 추리하거나 멈출 수 있어요. 멈추면 뽑은 타일은 가려진 채 내 줄에 들어가요.<br>틀리면 뽑은 타일이 공개된 채 들어가고 차례가 넘어가요.<br>뽑을 타일이 없는데 틀리면 내 타일 1장을 골라 공개해요.</p>
 <p>상대 타일을 전부 공개시키면 승리.</p></details>
 </main>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 let db=null,ref=null,S=null,me=null,sel=null,busy=false,err="";
+let room=location.hash.slice(1);
+if(!/^[a-z0-9]{8,20}$/.test(room)){room=Array.from(crypto.getRandomValues(new Uint8Array(12)),x=>(x%36).toString(36)).join("");history.replaceState(null,"","#"+room)}
+try{const v=localStorage.getItem("seat-"+room);if(v==="0"||v==="1")me=+v}catch(e){}
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
 const btn=(text,fn,cls)=>{const b=el("button",cls,text);b.onclick=fn;b.disabled=busy;return b};
@@ -38,7 +41,7 @@ const nm=i=>"플레이어 "+(i+1);
 const copy=()=>JSON.parse(JSON.stringify(S));
 async function save(next){
   if(busy)return;busy=true;err="";render();
-  try{await ref.set(next);S=next;sel=null;keep()}catch(e){err="상대에게 전달이 안 됐어요. 연결된 뒤 다시 눌러주세요."}
+  try{await ref.set(next);S=next;sel=null}catch(e){err="전달이 안 됐어요. 인터넷 연결을 확인하고 다시 눌러주세요."}
   busy=false;render();
 }
 function newGame(){
@@ -73,17 +76,19 @@ function tile(t,show,onclick,selected){
   const e=el(onclick?"button":"div","tile "+t.c+(t.open?" open":"")+(selected?" sel":""),show?String(t.n):"?");
   if(onclick){e.onclick=onclick;e.disabled=busy}return e;
 }
+function choose(i){me=i;sel=null;try{localStorage.setItem("seat-"+room,String(i))}catch(e){}render()}
 function render(){
   if(!db)return;
   const app=$("app"),st=$("status");app.replaceChildren();st.replaceChildren();
   if(err)st.append(el("p","",err));
-  if(!online){
-    st.append(el("div","",me===0?"상대를 기다리는 중이에요. 아래 링크를 보내주세요.":"상대에게 연결하는 중… 상대도 이 화면을 켜 두어야 해요."));
-    if(me===0){const i=el("input");i.readOnly=true;i.value=location.href;i.style.cssText="width:100%;padding:10px;margin-bottom:8px";
-      app.append(i,btn("초대 링크 복사",()=>{i.select();navigator.clipboard.writeText(i.value).catch(()=>{})},"primary"))}
-    return;
+  if(!S){const i=el("input");i.readOnly=true;i.value=location.href;i.style.cssText="width:100%;padding:10px;margin-bottom:8px";
+    app.append(i,btn("초대 링크 복사",()=>{i.select();navigator.clipboard.writeText(i.value).catch(()=>{})}),el("p"))}
+  if(me===null){
+    st.append(el("div","","자리를 고르세요. 두 사람이 서로 다른 자리를 골라야 해요."));
+    const r=el("div","row");r.append(btn(nm(0),()=>choose(0),"primary"),btn(nm(1),()=>choose(1),"primary"));app.append(r);return;
   }
-  if(!S){st.append(el("div","","연결됐어요!"));app.append(btn("게임 시작",newGame,"primary"));return}
+  const change=btn("자리 바꾸기 (지금: "+nm(me)+")",()=>choose(1-me));
+  if(!S){st.append(el("div","","아직 게임이 없어요."));app.append(btn("게임 시작",newGame,"primary"),el("p"),change);return}
   const mine=S["h"+me],opp=S["h"+(1-me)],over=S.winner!=null,my=!over&&S.turn===me;
   const canGuess=my&&!S.penalty&&(S.drawn||S.pool.length===0);
   let msg;
@@ -111,42 +116,24 @@ function render(){
   app.append(act,el("h2","","진행 기록"));
   const ul=el("ul");ul.id="log";S.log.forEach(x=>ul.append(el("li","",x)));app.append(ul);
   const foot=el("div","row");
-  foot.append(btn(over?"한 판 더":"새로 시작",()=>{if(over||confirmNew)newGame();else{confirmNew=true;render()}},over?"primary":""));
+  foot.append(btn(over?"한 판 더":"새로 시작",()=>{if(over||confirmNew)newGame();else{confirmNew=true;render()}},over?"primary":""),change);
   if(confirmNew&&!over)foot.firstChild.textContent="한 번 더 누르면 새로 시작";
   app.append(foot);
 }
 let confirmNew=false;
-let online=false,conn=null,peer=null;
-const store=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){}return null};
-let room=location.hash.slice(1);
-const mineRoom=store("myroom");
-if(!/^r[a-z0-9]{8,}$/.test(room)){room=mineRoom||"r"+Array.from(crypto.getRandomValues(new Uint8Array(10)),x=>(x%36).toString(36)).join("");store("myroom",room);history.replaceState(null,"","#"+room)}
-me=store("myroom")===room?0:1;
-const keep=()=>store("game-"+room,JSON.stringify(S));
-try{S=JSON.parse(store("game-"+room))}catch(e){S=null}
-db=true;
-ref={set:async next=>{if(!conn||!conn.open)throw new Error("offline");conn.send({s:next})}};
-function wire(c){
-  c.on("open",()=>{if(conn&&conn!==c)conn.close();conn=c;online=true;err="";if(me===0)c.send({s:S});render()});
-  c.on("data",d=>{if(d&&"s" in d){S=d.s;sel=null;confirmNew=false;keep();render()}});
-  c.on("close",()=>{if(conn!==c)return;online=false;render();if(me===1)setTimeout(dial,2000)});
-}
-let dialing=null;
-function dial(){
-  if(online||!peer||peer.destroyed)return;
-  clearTimeout(dialing);
-  if(peer.disconnected)peer.reconnect();else wire(peer.connect("sn-"+room,{reliable:true}));
-  dialing=setTimeout(dial,5000);
-}
 function start(){
-  if(!window.Peer){$("status").textContent="연결 도구를 못 불러왔어요. 새로고침해 주세요.";return}
-  peer=me===0?new Peer("sn-"+room,window.PEER_OPT):new Peer(window.PEER_OPT);
-  peer.on("open",()=>{if(me===1)dial()});
-  if(me===0)peer.on("connection",wire);
-  peer.on("disconnected",()=>setTimeout(()=>{if(!peer.destroyed&&peer.disconnected)peer.reconnect()},2000));
-  peer.on("error",e=>{if(e.type==="unavailable-id"){setTimeout(start,3000)}});
-  render();
+  if(!window.mqtt){$("status").textContent="연결 도구를 못 불러왔어요. 새로고침해 주세요.";return}
+  const topic="numcode/v1/"+room;
+  const client=mqtt.connect(window.BROKER||"wss://broker.emqx.io:8084/mqtt",{reconnectPeriod:2000,connectTimeout:8000});
+  ref={set:next=>new Promise((ok,no)=>{
+    if(!client.connected)return no(new Error("offline"));
+    const t=setTimeout(()=>no(new Error("timeout")),8000);
+    client.publish(topic,JSON.stringify(next),{qos:1,retain:true},e=>{clearTimeout(t);e?no(e):ok()});
+  })};
+  client.on("message",(tp,m)=>{try{const d=JSON.parse(m);if(!Array.isArray(d.h0))return;S=d;db=true;sel=null;confirmNew=false;render()}catch(e){}});
+  client.on("connect",()=>{err="";client.subscribe(topic,{qos:1},e=>{if(!e)setTimeout(()=>{db=true;render()},1500)})});
+  client.on("close",()=>{if(!db)$("status").textContent="서버에 연결하는 중…";else{err="연결이 잠깐 끊겼어요. 다시 붙는 중…";render()}});
+  addEventListener("hashchange",()=>location.reload());
 }
-addEventListener("hashchange",()=>location.reload());
 start();
 </script></body></html>
