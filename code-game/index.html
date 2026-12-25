@@ -40,7 +40,7 @@ const nm=i=>"플레이어 "+(i+1);
 const copy=()=>JSON.parse(JSON.stringify(S));
 async function save(next){
   if(busy)return;busy=true;err="";render();
-  try{await ref.set(next);S=next;sel=null}catch(e){err="전달이 안 됐어요. 인터넷 연결을 확인하고 다시 눌러주세요."}
+  try{await ref.set(next);S=next;sel=null}catch(e){err="전달이 안 됐어요. 원인: "+e.message}
   busy=false;render();
 }
 function newGame(){
@@ -122,7 +122,7 @@ function render(){
 let confirmNew=false;
 function start(){
   const url=(window.RELAY||"https://ntfy.sh")+"/numcode-v2-"+room;
-  ref={set:async next=>{const r=await fetch(url+"/publish?message="+encodeURIComponent(JSON.stringify(next)),{cache:"no-store"});if(!r.ok)throw new Error(r.status)}};
+  ref={set:async next=>{const r=await fetch(url+"/publish?message="+encodeURIComponent(JSON.stringify(next)),{cache:"no-store"});if(!r.ok)throw new Error(r.status+" "+(await r.text()).slice(0,200))}};
   const es=new EventSource(url+"/sse?since=12h");
   es.onmessage=e=>{try{const d=JSON.parse(JSON.parse(e.data).message);if(!Array.isArray(d.h0))return;
     if(JSON.stringify(d)===JSON.stringify(S))return;S=d;sel=null;confirmNew=false;if(db)render()}catch(x){}};
