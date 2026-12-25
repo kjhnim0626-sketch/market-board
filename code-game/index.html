@@ -26,7 +26,6 @@ details{margin-top:16px;color:var(--sub);font-size:14px}
 <p>내 차례에 ① 타일 1장 뽑기 ② 상대의 가려진 타일을 골라 숫자 맞히기.<br>맞히면 그 타일이 공개되고, 더 추리하거나 멈출 수 있어요. 멈추면 뽑은 타일은 가려진 채 내 줄에 들어가요.<br>틀리면 뽑은 타일이 공개된 채 들어가고 차례가 넘어가요.<br>뽑을 타일이 없는데 틀리면 내 타일 1장을 골라 공개해요.</p>
 <p>상대 타일을 전부 공개시키면 승리.</p></details>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 let db=null,ref=null,S=null,me=null,sel=null,busy=false,err="";
 let room=location.hash.slice(1);
@@ -51,7 +50,7 @@ function newGame(){
   const first=S&&S.winner!=null?1-S.winner:Math.floor(Math.random()*2);
   save({h0,h1,pool,turn:first,drawn:null,hit:false,penalty:false,winner:null,log:["새 게임 시작. "+nm(first)+"부터."]});
 }
-const say=(s,t)=>{s.log=[t,...s.log].slice(0,12)};
+const say=(s,t)=>{s.log=[t,...s.log].slice(0,8)};
 const endTurn=s=>{s.turn=1-s.turn;s.drawn=null;s.hit=false;s.penalty=false};
 function draw(c){const s=copy();const i=s.pool.findIndex(t=>t.c===c);if(i<0)return;s.drawn=s.pool.splice(i,1)[0];save(s)}
 function guess(n){
@@ -122,17 +121,13 @@ function render(){
 }
 let confirmNew=false;
 function start(){
-  if(!window.mqtt){$("status").textContent="연결 도구를 못 불러왔어요. 새로고침해 주세요.";return}
-  const topic="numcode/v1/"+room;
-  const client=mqtt.connect(window.BROKER||"wss://mqtt.eclipseprojects.io:443/mqtt",{reconnectPeriod:2000,connectTimeout:8000});
-  ref={set:next=>new Promise((ok,no)=>{
-    if(!client.connected)return no(new Error("offline"));
-    const t=setTimeout(()=>no(new Error("timeout")),8000);
-    client.publish(topic,JSON.stringify(next),{qos:1,retain:true},e=>{clearTimeout(t);e?no(e):ok()});
-  })};
-  client.on("message",(tp,m)=>{try{const d=JSON.parse(m);if(!Array.isArray(d.h0))return;S=d;db=true;sel=null;confirmNew=false;render()}catch(e){}});
-  client.on("connect",()=>{err="";client.subscribe(topic,{qos:1},e=>{if(!e)setTimeout(()=>{db=true;render()},1500)})});
-  client.on("close",()=>{if(!db)$("status").textContent="서버에 연결하는 중…";else{err="연결이 잠깐 끊겼어요. 다시 붙는 중…";render()}});
+  const url=(window.RELAY||"https://ntfy.sh")+"/numcode-v2-"+room;
+  ref={set:async next=>{const r=await fetch(url,{method:"POST",body:JSON.stringify(next)});if(!r.ok)throw new Error(r.status)}};
+  const es=new EventSource(url+"/sse?since=12h");
+  es.onmessage=e=>{try{const d=JSON.parse(JSON.parse(e.data).message);if(!Array.isArray(d.h0))return;
+    if(JSON.stringify(d)===JSON.stringify(S))return;S=d;sel=null;confirmNew=false;if(db)render()}catch(x){}};
+  es.onopen=()=>{err="";setTimeout(()=>{db=true;render()},1500)};
+  es.onerror=()=>{if(!db)$("status").textContent="서버에 연결하는 중…";else{err="연결이 잠깐 끊겼어요. 다시 붙는 중…";render()}};
   addEventListener("hashchange",()=>location.reload());
 }
 start();
