@@ -122,9 +122,16 @@ function render(){
 let confirmNew=false;
 function start(){
   const url=(window.RELAY||"https://ntfy.sh")+"/numcode-v2-"+room;
-  ref={set:async next=>{const r=await fetch(url+"/publish?message="+encodeURIComponent(JSON.stringify(next)),{cache:"no-store"});if(!r.ok)throw new Error(r.status+" "+(await r.text()).slice(0,200))}};
+  let waiting=null;
+  ref={set:next=>new Promise((ok,no)=>{
+    const body=JSON.stringify(next);
+    const t=setTimeout(()=>{waiting=null;no(new Error("8초 안에 되돌아오지 않음"))},8000);
+    waiting={body,ok:()=>{clearTimeout(t);waiting=null;ok()}};
+    fetch(url+"/publish?message="+encodeURIComponent(body),{mode:"no-cors",cache:"no-store"}).catch(e=>{clearTimeout(t);waiting=null;no(e)});
+  })};
   const es=new EventSource(url+"/sse?since=12h");
   es.onmessage=e=>{try{const d=JSON.parse(JSON.parse(e.data).message);if(!Array.isArray(d.h0))return;
+    if(waiting&&JSON.stringify(d)===waiting.body)waiting.ok();
     if(JSON.stringify(d)===JSON.stringify(S))return;S=d;sel=null;confirmNew=false;if(db)render()}catch(x){}};
   es.onopen=()=>{err="";setTimeout(()=>{db=true;render()},1500)};
   es.onerror=()=>{if(!db)$("status").textContent="서버에 연결하는 중…";else{err="연결이 잠깐 끊겼어요. 다시 붙는 중…";render()}};
