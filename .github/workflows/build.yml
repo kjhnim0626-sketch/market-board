@@ -32,7 +32,7 @@ jobs:
         env:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
           ECOS_KEY: ${{ secrets.ECOS_KEY }}
-      - run: mkdir _site && cp index.html _site/
+      - run: mkdir _site && cp index.html _site/ && cp -r code-game _site/
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
