@@ -124,7 +124,7 @@ let confirmNew=false;
 function start(){
   if(!window.mqtt){$("status").textContent="연결 도구를 못 불러왔어요. 새로고침해 주세요.";return}
   const topic="numcode/v1/"+room;
-  const client=mqtt.connect(window.BROKER||"wss://broker.emqx.io:8084/mqtt",{reconnectPeriod:2000,connectTimeout:8000});
+  const client=mqtt.connect(window.BROKER||"wss://mqtt.eclipseprojects.io:443/mqtt",{reconnectPeriod:2000,connectTimeout:8000});
   ref={set:next=>new Promise((ok,no)=>{
     if(!client.connected)return no(new Error("offline"));
     const t=setTimeout(()=>no(new Error("timeout")),8000);
