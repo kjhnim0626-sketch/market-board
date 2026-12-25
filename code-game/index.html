@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>숫자 암호 — 둘이서</title><meta name="claude:search" content="두 사람이 각자 기기에서 함께 하는 숫자 추리 보드게임. 검정과 흰색 숫자 타일을 순서대로 놓고 상대의 가려진 숫자를 맞힌다.">
+<style>
+:root{--bg:#f3f1ec;--card:#fff;--ink:#1d1d1f;--sub:#6b6b70;--line:#d9d6cf;--acc:#c2410c}
+@media(prefers-color-scheme:dark){:root{--bg:#16161a;--card:#222228;--ink:#f1f1f3;--sub:#a0a0a8;--line:#3a3a42;--acc:#fb923c}}
+:root[data-theme=dark]{--bg:#16161a;--card:#222228;--ink:#f1f1f3;--sub:#a0a0a8;--line:#3a3a42;--acc:#fb923c}
+:root[data-theme=light]{--bg:#f3f1ec;--card:#fff;--ink:#1d1d1f;--sub:#6b6b70;--line:#d9d6cf;--acc:#c2410c}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:520px;margin:0 auto;padding:16px}h1{font-size:20px;margin:0 0 8px}h2{font-size:13px;color:var(--sub);margin:16px 0 6px;font-weight:600}
+.row{display:flex;flex-wrap:wrap;gap:6px}
+.tile{width:44px;height:62px;border-radius:8px;border:2px solid #888;font-size:22px;font-weight:700;display:flex;align-items:center;justify-content:center;padding:0;position:relative}
+.b{background:#111;color:#fff}.w{background:#fafafa;color:#111}
+.open{opacity:.55}.open::after{content:"공개";position:absolute;bottom:1px;font-size:10px}
+.sel{outline:3px solid var(--acc);outline-offset:2px}
+button{font:inherit;cursor:pointer;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+button.tile.b{background:#111;color:#fff}button.tile.w{background:#fafafa;color:#111}
+button:disabled{cursor:default;opacity:.5}button.tile:disabled{opacity:1}button.tile.open:disabled{opacity:.55}
+.primary{border-color:var(--acc);color:var(--acc);font-weight:700}
+#status{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:8px 0}
+.num{width:48px;padding:10px 0}#log{color:var(--sub);font-size:14px;padding-left:18px}
+details{margin-top:16px;color:var(--sub);font-size:14px}
+</style></head><body><main>
+<h1>숫자 암호</h1><div id="status">불러오는 중…</div><div id="app"></div>
+<details><summary>규칙</summary>
+<p>검정·흰색 0~11 타일. 각자 4장으로 시작하고, 왼쪽부터 작은 수 순서예요. 같은 수면 검정이 왼쪽.</p>
+<p>내 차례에 ① 타일 1장 뽑기 ② 상대의 가려진 타일을 골라 숫자 맞히기.<br>맞히면 그 타일이 공개되고, 더 추리하거나 멈출 수 있어요. 멈추면 뽑은 타일은 가려진 채 내 줄에 들어가요.<br>틀리면 뽑은 타일이 공개된 채 들어가고 차례가 넘어가요.<br>뽑을 타일이 없는데 틀리면 내 타일 1장을 골라 공개해요.</p>
+<p>상대 타일을 전부 공개시키면 승리.</p></details>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+let db=null,ref=null,S=null,me=null,sel=null,busy=false,err="";
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const btn=(text,fn,cls)=>{const b=el("button",cls,text);b.onclick=fn;b.disabled=busy;return b};
+const key=t=>t.n*2+(t.c==="w"?1:0);
+const insert=(hand,t)=>{hand.push(t);hand.sort((a,b)=>key(a)-key(b))};
+const nm=i=>"플레이어 "+(i+1);
+const copy=()=>JSON.parse(JSON.stringify(S));
+async function save(next){
+  if(busy)return;busy=true;err="";render();
+  try{await ref.set(next);S=next;sel=null;keep()}catch(e){err="상대에게 전달이 안 됐어요. 연결된 뒤 다시 눌러주세요."}
+  busy=false;render();
+}
+function newGame(){
+  const pool=[];for(const c of["b","w"])for(let n=0;n<12;n++)pool.push({c,n,open:false});
+  for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]]}
+  const h0=[],h1=[];for(let i=0;i<4;i++){insert(h0,pool.pop());insert(h1,pool.pop())}
+  const first=S&&S.winner!=null?1-S.winner:Math.floor(Math.random()*2);
+  save({h0,h1,pool,turn:first,drawn:null,hit:false,penalty:false,winner:null,log:["새 게임 시작. "+nm(first)+"부터."]});
+}
+const say=(s,t)=>{s.log=[t,...s.log].slice(0,12)};
+const endTurn=s=>{s.turn=1-s.turn;s.drawn=null;s.hit=false;s.penalty=false};
+function draw(c){const s=copy();const i=s.pool.findIndex(t=>t.c===c);if(i<0)return;s.drawn=s.pool.splice(i,1)[0];save(s)}
+function guess(n){
+  const s=copy(),opp=s["h"+(1-me)],t=opp[sel];
+  const label=(t.c==="b"?"검정":"흰색")+" "+(sel+1)+"번째 = "+n;
+  if(t.n===n){
+    t.open=true;s.hit=true;say(s,nm(me)+": "+label+" → 정답");
+    if(opp.every(x=>x.open)){s.winner=me;if(s.drawn){insert(s["h"+me],s.drawn);s.drawn=null}}
+  }else{
+    say(s,nm(me)+": "+label+" → 오답");
+    if(s.drawn){s.drawn.open=true;insert(s["h"+me],s.drawn);endTurn(s)}
+    else s.penalty=true;
+  }
+  save(s);
+}
+function stop(){const s=copy();if(s.drawn)insert(s["h"+me],s.drawn);say(s,nm(me)+": 여기서 멈춤");endTurn(s);save(s)}
+function reveal(i){
+  const s=copy(),h=s["h"+me];h[i].open=true;say(s,nm(me)+": 벌칙으로 타일 1장 공개");
+  if(h.every(x=>x.open))s.winner=1-me;endTurn(s);save(s);
+}
+function tile(t,show,onclick,selected){
+  const e=el(onclick?"button":"div","tile "+t.c+(t.open?" open":"")+(selected?" sel":""),show?String(t.n):"?");
+  if(onclick){e.onclick=onclick;e.disabled=busy}return e;
+}
+function render(){
+  if(!db)return;
+  const app=$("app"),st=$("status");app.replaceChildren();st.replaceChildren();
+  if(err)st.append(el("p","",err));
+  if(!online){
+    st.append(el("div","",me===0?"상대를 기다리는 중이에요. 아래 링크를 보내주세요.":"상대에게 연결하는 중… 상대도 이 화면을 켜 두어야 해요."));
+    if(me===0){const i=el("input");i.readOnly=true;i.value=location.href;i.style.cssText="width:100%;padding:10px;margin-bottom:8px";
+      app.append(i,btn("초대 링크 복사",()=>{i.select();navigator.clipboard.writeText(i.value).catch(()=>{})},"primary"))}
+    return;
+  }
+  if(!S){st.append(el("div","","연결됐어요!"));app.append(btn("게임 시작",newGame,"primary"));return}
+  const mine=S["h"+me],opp=S["h"+(1-me)],over=S.winner!=null,my=!over&&S.turn===me;
+  const canGuess=my&&!S.penalty&&(S.drawn||S.pool.length===0);
+  let msg;
+  if(over)msg=S.winner===me?"이겼어요!":"졌어요. 한 판 더?";
+  else if(!my)msg="상대("+nm(S.turn)+") 차례예요. 기다려 주세요.";
+  else if(S.penalty)msg="틀렸어요. 공개할 내 타일 1장을 누르세요.";
+  else if(!canGuess)msg="내 차례! 타일 색을 골라 1장 뽑으세요.";
+  else if(S.hit)msg="정답! 더 맞히거나 멈출 수 있어요.";
+  else msg="상대의 ? 타일을 하나 누르고 숫자를 맞혀보세요.";
+  st.append(el("strong","",msg));
+  app.append(el("h2","","상대 타일"));
+  const o=el("div","row");opp.forEach((t,i)=>o.append(tile(t,t.open||over,canGuess&&!t.open?()=>{sel=i;render()}:null,canGuess&&sel===i)));app.append(o);
+  if(canGuess&&sel!==null&&opp[sel]&&!opp[sel].open){
+    app.append(el("h2","","숫자 고르기"));
+    const r=el("div","row");for(let n=0;n<12;n++)r.append(btn(String(n),()=>guess(n),"num"));app.append(r);
+  }
+  app.append(el("h2","","내 타일"));
+  const m=el("div","row");mine.forEach((t,i)=>m.append(tile(t,true,my&&S.penalty&&!t.open?()=>reveal(i):null)));app.append(m);
+  if(my&&S.drawn){app.append(el("h2","","이번에 뽑은 타일"));const r=el("div","row");r.append(tile(S.drawn,true));app.append(r)}
+  const act=el("div","row");act.style.marginTop="14px";
+  if(my&&!S.drawn&&!S.penalty&&S.pool.length){
+    for(const[c,l]of[["b","검정"],["w","흰색"]]){const k=S.pool.filter(t=>t.c===c).length;const b=btn(l+" 뽑기 ("+k+")",()=>draw(c),"primary");if(!k)b.disabled=true;act.append(b)}
+  }
+  if(my&&S.hit)act.append(btn("멈추고 차례 넘기기",stop,"primary"));
+  app.append(act,el("h2","","진행 기록"));
+  const ul=el("ul");ul.id="log";S.log.forEach(x=>ul.append(el("li","",x)));app.append(ul);
+  const foot=el("div","row");
+  foot.append(btn(over?"한 판 더":"새로 시작",()=>{if(over||confirmNew)newGame();else{confirmNew=true;render()}},over?"primary":""));
+  if(confirmNew&&!over)foot.firstChild.textContent="한 번 더 누르면 새로 시작";
+  app.append(foot);
+}
+let confirmNew=false;
+let online=false,conn=null,peer=null;
+const store=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){}return null};
+let room=location.hash.slice(1);
+const mineRoom=store("myroom");
+if(!/^r[a-z0-9]{8,}$/.test(room)){room=mineRoom||"r"+Array.from(crypto.getRandomValues(new Uint8Array(10)),x=>(x%36).toString(36)).join("");store("myroom",room);history.replaceState(null,"","#"+room)}
+me=store("myroom")===room?0:1;
+const keep=()=>store("game-"+room,JSON.stringify(S));
+try{S=JSON.parse(store("game-"+room))}catch(e){S=null}
+db=true;
+ref={set:async next=>{if(!conn||!conn.open)throw new Error("offline");conn.send({s:next})}};
+function wire(c){
+  c.on("open",()=>{if(conn&&conn!==c)conn.close();conn=c;online=true;err="";if(me===0)c.send({s:S});render()});
+  c.on("data",d=>{if(d&&"s" in d){S=d.s;sel=null;confirmNew=false;keep();render()}});
+  c.on("close",()=>{if(conn!==c)return;online=false;render();if(me===1)setTimeout(dial,2000)});
+}
+let dialing=null;
+function dial(){
+  if(online||!peer||peer.destroyed)return;
+  clearTimeout(dialing);
+  if(peer.disconnected)peer.reconnect();else wire(peer.connect("sn-"+room,{reliable:true}));
+  dialing=setTimeout(dial,5000);
+}
+function start(){
+  if(!window.Peer){$("status").textContent="연결 도구를 못 불러왔어요. 새로고침해 주세요.";return}
+  peer=me===0?new Peer("sn-"+room,window.PEER_OPT):new Peer(window.PEER_OPT);
+  peer.on("open",()=>{if(me===1)dial()});
+  if(me===0)peer.on("connection",wire);
+  peer.on("disconnected",()=>setTimeout(()=>{if(!peer.destroyed&&peer.disconnected)peer.reconnect()},2000));
+  peer.on("error",e=>{if(e.type==="unavailable-id"){setTimeout(start,3000)}});
+  render();
+}
+addEventListener("hashchange",()=>location.reload());
+start();
+</script></body></html>
